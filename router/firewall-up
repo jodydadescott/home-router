@@ -1,0 +1,22 @@
+#!/bin/sh
+# Brings up the router data plane in fail-closed order:
+#   WAN interface -> nftables ruleset -> IP forwarding.
+# If anything fails before the last step, forwarding stays off.
+#
+# Environment:
+#   WAN_PARENT   parent interface for the WAN VLAN (e.g. trunk0)
+#   WAN_VLAN_ID  802.1Q VLAN ID of WAN; leave empty when WAN is a physical port named "wan"
+set -eu
+
+if [ -n "${WAN_VLAN_ID:-}" ]; then
+	ip link show wan >/dev/null 2>&1 ||
+		ip link add link "${WAN_PARENT:?WAN_PARENT is required with WAN_VLAN_ID}" name wan type vlan id "$WAN_VLAN_ID"
+fi
+ip link set wan up
+
+nft -f /etc/router/nftables.nft
+
+# dhcpcd does router solicitation/advertisement handling on wan itself.
+sysctl -qw net.ipv6.conf.wan.accept_ra=0
+sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv6.conf.all.forwarding=1

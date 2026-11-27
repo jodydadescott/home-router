@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Home-router deploy tool. Runs inside the toolbox container (see ./tb).
+#   /tools = this repo (read-only)    /work = the config repo    /ssh = the user's ~/.ssh (read-only)
+#
+# Config repo layout:
+#   router.env        ROUTER_HOST=core@<router address>
+#   images.txt        "<local ref used by Quadlets> <upstream ref pinned by digest>" per line (tb pulls, tags and ships them)
+#   keys/*.pub        SSH public keys referenced by Butane (ssh_authorized_keys_local)
+#   butane/*.bu       host layer, rendered to build/*.ign
+#   files/            installed to /etc/home-router/ (mounted into containers at /etc/router/)
+#   quadlet/          installed to /etc/containers/systemd/home-router/
+#
+# Commands:
+#   check     lint scripts, Butane (--strict), the nftables ruleset and the Quadlets
+#   ignition  render butane/*.bu to build/*.ign
+#   deploy    load the images tb prepared, push the app layer to ROUTER_HOST and restart it
+set -euo pipefail
+
+cd /work
+# shellcheck source=/dev/null
+[ -f router.env ] && . ./router.env
+
+ssh_opts=(-i "${SSH_KEY:-/ssh/id_ed25519}" -o UserKnownHostsFile=/work/build/known_hosts -o StrictHostKeyChecking=accept-new)
+
+render() {
+	mkdir -p build
+	for bu in butane/*.bu; do
+		butane --strict --files-dir keys "$bu" -o "build/$(basename "$bu" .bu).ign"
+	done
+}
+
+check() {
+	shellcheck /tools/hr /tools/tb /tools/router/firewall-up /tools/unifi/init-mongo.sh
+	render
+	nft -c -f files/nftables.nft
+	QUADLET_UNIT_DIRS=/work/quadlet /usr/libexec/podman/quadlet -dryrun >/dev/null
+	sed -n 's/^Image=//p' quadlet/*.container | grep -vx localhost/router:latest | sort -u | while read -r image; do
+		grep -q "^${image}[[:space:]]" images.txt || { echo "check: $image is used by a Quadlet but missing from images.txt" >&2; exit 1; }
+	done
+	echo "check: ok"
+}
+
+deploy() {
+	: "${ROUTER_HOST:?set ROUTER_HOST in router.env}"
+	mkdir -p build
+
+	# Images prepared by tb (build/images/*.tar + *.ref). The router image is always reloaded;
+	# others are pinned refs, so they're sent only if the router doesn't have them yet.
+	for ref_file in build/images/*.ref; do
+		ref=$(cat "$ref_file")
+		# shellcheck disable=SC2029  # $ref is meant to expand here
+		if [ "$ref" != localhost/router:latest ] &&
+			ssh "${ssh_opts[@]}" "$ROUTER_HOST" sudo podman image exists "$ref"; then
+			echo "image present: $ref"
+			continue
+		fi
+		echo "loading image: $ref"
+		ssh "${ssh_opts[@]}" "$ROUTER_HOST" sudo podman load -q <"${ref_file%.ref}.tar"
+	done
+
+	tar -C / -cf - tools/unifi work/files work/quadlet |
+		ssh "${ssh_opts[@]}" "$ROUTER_HOST" 'rm -rf ~/home-router-stage && mkdir ~/home-router-stage && tar -C ~/home-router-stage -xf -'
+	# shellcheck disable=SC2016  # expanded on the router, not here
+	ssh "${ssh_opts[@]}" "$ROUTER_HOST" 'sudo sh -s "$HOME/home-router-stage"' <<'REMOTE'
+set -eu
+stage=$1
+
+for secret in $(sed -n 's/^Secret=\([^,]*\).*/\1/p' "$stage"/work/quadlet/*.container | sort -u); do
+	podman secret exists "$secret" ||
+		head -c 24 /dev/urandom | base64 | tr -d '/+=\n' | podman secret create "$secret" - >/dev/null
+done
+
+rm -rf /etc/home-router /etc/containers/systemd/home-router
+cp -r "$stage/work/files" /etc/home-router
+cp "$stage/tools/unifi/init-mongo.sh" /etc/home-router/init-mongo.sh
+chmod 0755 /etc/home-router/init-mongo.sh
+cp -r "$stage/work/quadlet" /etc/containers/systemd/home-router
+
+systemctl daemon-reload
+units=$(for f in "$stage"/work/quadlet/*.container; do basename "$f" .container; done | sed 's/$/.service/')
+# shellcheck disable=SC2086
+systemctl restart $units
+# shellcheck disable=SC2086
+systemctl --no-pager --lines=0 status $units
+REMOTE
+}
+
+case "${1:-}" in
+check) check ;;
+ignition) render ;;
+deploy) deploy ;;
+*)
+	echo "usage: hr check|ignition|deploy" >&2
+	exit 2
+	;;
+esac

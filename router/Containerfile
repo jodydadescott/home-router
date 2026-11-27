@@ -1,0 +1,5 @@
+# Router data-plane image: nftables, dhcpcd (WAN DHCPv4 + DHCPv6/PD), dnsmasq (LAN DHCP/RA/DNS).
+# Contains no site config: every config file is mounted from the host at /etc/router/.
+FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+RUN apk add --no-cache nftables dhcpcd dnsmasq iproute2
+COPY firewall-up /usr/local/bin/firewall-up

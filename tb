@@ -1,0 +1,41 @@
+#!/bin/sh
+# Runs hr inside the deploy toolbox container, using colima's containerd on the Mac.
+# Usage: cd <config repo> && <path to router-tools>/tb check|ignition|deploy
+#
+# For deploy, first prepares every container image the router runs, for linux/amd64, under build/images/:
+#   router.tar     built from router/ in this repo
+#   <n>.tar        one per line of the config repo's images.txt, pulled by pinned digest and tagged with its local ref
+# Each <n>.ref holds the local ref the Quadlets use. hr deploy loads them on the router, so the router
+# never needs internet access to be deployed.
+set -eu
+tools=$(cd "$(dirname "$0")" && pwd)
+nerdctl() { colima nerdctl -- "$@"; }
+
+nerdctl build -q -t home-router-toolbox "$tools/toolbox" >/dev/null
+
+if [ "${1:-}" = deploy ]; then
+	rm -rf build/images && mkdir -p build/images
+
+	nerdctl build -q --platform linux/amd64 -t localhost/router:latest "$tools/router" >/dev/null
+	nerdctl save --platform linux/amd64 localhost/router:latest >build/images/router.tar
+	tar -tf build/images/router.tar >/dev/null
+	echo localhost/router:latest >build/images/router.ref
+
+	# nerdctl reads stdin, so it gets </dev/null to keep it from consuming the rest of images.txt.
+	n=0
+	grep -v '^[[:space:]]*\(#\|$\)' images.txt | while read -r local upstream; do
+		n=$((n + 1))
+		nerdctl pull -q --platform linux/amd64 "$upstream" </dev/null >/dev/null
+		nerdctl tag "$upstream" "$local" </dev/null
+		nerdctl save --platform linux/amd64 "$local" </dev/null >"build/images/$n.tar"
+		tar -tf "build/images/$n.tar" >/dev/null
+		echo "$local" >"build/images/$n.ref"
+	done
+fi
+
+tty=
+[ -t 0 ] && tty=-t
+exec colima nerdctl -- run --rm -i $tty --cap-add NET_ADMIN \
+	-e ROUTER_HOST -e SSH_KEY \
+	-v "$tools:/tools:ro" -v "$PWD:/work" -v "$HOME/.ssh:/ssh:ro" \
+	-w /work home-router-toolbox /tools/hr "$@"

@@ -1,0 +1,6 @@
+# Deploy toolbox: everything needed to render Ignition, check configs,
+# and push the app layer to the router. Runs on the Mac via ./tb.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install butane coreos-installer openssh-clients skopeo nftables ShellCheck jq podman \
+ && dnf clean all
+WORKDIR /work
